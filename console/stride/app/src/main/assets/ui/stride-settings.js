@@ -336,6 +336,35 @@
     return s;
   }
 
+  /* A speed that is stored in km/h whatever the screen says. In miles the
+     stepper counts in whole half-mph (1.0, 1.5, 2.0 ...) and converts on the
+     way out. The range is the km/h one, narrowed to the half-mph values inside
+     it, so a 1–6 km/h range is 1.0–3.5 mph. A value stored off that grid shows
+     as it is until the first tap, which lands on the next step in that
+     direction. */
+  function speedStepper(key, kph, minKph, maxKph) {
+    if (!STRIDE.mi()) return stepper(key, kph, minKph, maxKph, 0.5, 'km/h', 1);
+    var K = 1.609344, STEP = 0.5, EPS = 1e-9;
+    var lo = Math.ceil(minKph / K / STEP - EPS) * STEP;
+    var hi = Math.floor(maxKph / K / STEP + EPS) * STEP;
+    var mph = kph / K;
+    var s = el('div', 'sx-step');
+    var v = el('div', 'sx-v');
+    var draw = function () { v.innerHTML = mph.toFixed(1) + '<small>mph</small>'; };
+    var bump = function (d) {
+      var next = d > 0 ? (Math.floor(mph / STEP + EPS) + 1) * STEP
+                       : (Math.ceil(mph / STEP - EPS) - 1) * STEP;
+      mph = Math.min(hi, Math.max(lo, next));
+      draw();
+      save(key, Math.round(mph * K * 100) / 100);
+    };
+    s.appendChild(press(el('button', '', '&minus;'), function () { bump(-1); }));
+    s.appendChild(v);
+    s.appendChild(press(el('button', '', '+'), function () { bump(1); }));
+    draw();
+    return s;
+  }
+
   /* Somebody's age, which saves through setPersonAge rather than the global
      store the ordinary stepper writes to — it belongs to a person, not to the
      console.
@@ -630,8 +659,8 @@
         if (p.name === S.default_walker) bits.push('Default');
         if (p.weight_kg > 0) bits.push(p.weight_kg + ' kg');
         if (p.hr_max > 0) bits.push('max ' + p.hr_max);
-        c.innerHTML = '<div class="sx-av">' + p.name.charAt(0).toUpperCase() + '</div>' +
-                      '<div class="sx-pn">' + p.name + '</div>' +
+        c.innerHTML = '<div class="sx-av">' + global.STRIDE.esc(p.name.charAt(0).toUpperCase()) + '</div>' +
+                      '<div class="sx-pn">' + global.STRIDE.esc(p.name) + '</div>' +
                       '<div class="sx-pd">' + bits.join(' · ') + '</div>';
         press(c, function () { editPerson(p.name); });
         list.appendChild(c);
@@ -705,7 +734,7 @@
       editing = name;
       drawPeople();
       detail.innerHTML = '';
-      detail.appendChild(el('div', 'sx-gh', p.name));
+      detail.appendChild(el('div', 'sx-gh', global.STRIDE.esc(p.name)));
       detail.appendChild(row('Weight',
         'Only used for the power estimate on the running screen. Without it there is ' +
         'no power figure, rather than one made up for an average walker.',
@@ -782,12 +811,12 @@
         draw();
         return s;
       }
-      detail.appendChild(row('Start as ' + p.name,
+      detail.appendChild(row('Start as ' + global.STRIDE.esc(p.name),
         'Assume this person when the belt starts without anyone tapping a name.',
         press(el('button', 'sx-pill', 'MAKE DEFAULT'), function () {
           save('default_walker', p.name); drawPeople(); drawDefault();
         })));
-      detail.appendChild(row('Remove ' + p.name,
+      detail.appendChild(row('Remove ' + global.STRIDE.esc(p.name),
         'Their recorded walks are not deleted.',
         press(el('button', 'sx-pill sx-warn', 'REMOVE'), function () {
           try { S = JSON.parse(bridge().removePerson(p.name)); } catch (e) {}
@@ -810,7 +839,7 @@
     function drawDefault() {
       defRow.innerHTML = '';
       var opts = [['', 'Ask every time']];
-      (S.people || []).forEach(function (p) { opts.push([p.name, p.name]); });
+      (S.people || []).forEach(function (p) { opts.push([p.name, global.STRIDE.esc(p.name)]); });
       defRow.appendChild(row('Start as', 'Who the welcome screen assumes.',
         segment('default_walker', opts, S.default_walker || '', function () { drawPeople(); })));
     }
@@ -1031,7 +1060,7 @@
     g2.appendChild(row('Cool-down', '',
       stepper('cooldown_min', S.cooldown_min || 0, 0, 10, 1, 'min')));
     g2.appendChild(row('Warm-up speed', 'Also the speed a cool-down eases back to.',
-      stepper('warmup_kph', S.warmup_kph || 2, 1, 6, 0.5, 'km/h', 1)));
+      speedStepper('warmup_kph', S.warmup_kph || 2, 1, 6)));
     sc.appendChild(g2);
 
     var g3 = group('Routes');
@@ -1050,8 +1079,8 @@
       el('div', 'sx-ro', '<b>' + lim.minGrade.toFixed(1) + '</b> to <b>+' +
         lim.maxGrade.toFixed(1) + '</b> %')));
     g4.appendChild(row('Speed range', '',
-      el('div', 'sx-ro', '<b>' + lim.minKph.toFixed(1) + '</b> to <b>' +
-        lim.maxKph.toFixed(1) + '</b> km/h')));
+      el('div', 'sx-ro', '<b>' + STRIDE.spd(lim.minKph) + '</b> to <b>' +
+        STRIDE.spd(lim.maxKph) + '</b> ' + STRIDE.spdUnit())));
     sc.appendChild(g4);
 
     var g5 = group('Saved walks');
@@ -1364,10 +1393,10 @@
     } else {
       var g = group(routes.length + (routes.length === 1 ? ' route' : ' routes'));
       routes.forEach(function (r) {
-        var km = ((r.distance_m || 0) / 1000).toFixed(2);
+        var km = global.STRIDE.kmText((r.distance_m || 0) / 1000);
         var climb = Math.round(r.climb_m || 0);
         var changes = (r.segments || []).length;
-        var desc = km + ' km · ' + climb + ' m of climb · ' + changes +
+        var desc = km + ' · ' + climb + ' m of climb · ' + changes +
                    ' incline changes';
         if (r.difficulty && r.difficulty !== 1) {
           desc += ' · at ' + Math.round(r.difficulty * 100) + '%';
@@ -1521,6 +1550,26 @@
    * falls back to appending in the light DOM, which is the old broken-looking
    * behaviour rather than no settings screen at all.
    */
+  /* No shadow root (Chromium 51 on Android 7 consoles): prefix every rule with
+     #stride-settings so it outranks bare element selectors from the host UI,
+     and reset leaked button styles (e.g. original.html's pill rules). */
+  function scopedCss() {
+    var P = '#stride-settings ';
+    var out = CSS.replace(/(^|\})([^{}@]+)\{/g, function (m, close, sel) {
+      if (/^\s*(from|to|[\d.%,\s]+)\s*$/.test(sel)) return m;
+      return close + sel.split(',').map(function (x) {
+        x = x.trim();
+        return x === ':host' ? P.trim() : P + x;
+      }).join(',') + '{';
+    });
+    return P + 'button{flex:none;max-width:none;min-width:0;height:auto;margin:0;' +
+      'border-radius:0;letter-spacing:normal;text-transform:none;font-size:inherit;' +
+      'color:inherit;transition:none;touch-action:manipulation;animation:none}' +
+      P + 'button:active{transform:none}' +
+      P + '.sx-root{letter-spacing:normal;text-transform:none;line-height:normal;' +
+      'font-size:16px;text-align:left}' + out;
+  }
+
   function build() {
     if (root) return;
 
@@ -1535,7 +1584,7 @@
     if (host.attachShadow) mount = host.attachShadow({ mode: 'open' });
 
     var style = document.createElement('style');
-    style.textContent = paletteCss() + CSS;
+    style.textContent = paletteCss() + (mount === host ? scopedCss() : CSS);
     mount.appendChild(style);
 
     shadowHost = host;

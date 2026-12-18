@@ -20,13 +20,16 @@ android {
 
     defaultConfig {
         applicationId = "dev.stride.hud"
+        // Fork: 28, not upstream's 24. NasCopy (java.util.Base64) and SwitchBubble
+        // (foreground service, notification channel) are fork-only and need API 26+;
+        // this fork runs on Android 9 (SDK 28) X22i consoles, not Android 7 ones.
         minSdk = 28
         targetSdk = 28
         // Bumped per release, because the About screen is the only place
         // anyone can see which build is on a console, and "0.1-spike · build 1"
         // was still being shown four months and one published repo later.
-        versionCode = 4
-        versionName = "0.8.0"
+        versionCode = 5
+        versionName = "0.9.0"
     }
     /*
      * A release build is what belongs on a treadmill.
