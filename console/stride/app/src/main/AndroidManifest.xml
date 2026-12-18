@@ -24,21 +24,31 @@
          miserable thing to debug. This app targets SDK 28, so that is the rule
          that applies here and the permission has to be granted at runtime.
 
-         BLUETOOTH_SCAN / BLUETOOTH_CONNECT replaced it in API 31 and are
-         declared for the day targetSdk moves. `neverForLocation` states what is
-         already true — the scan filters on the heart rate service UUID and the
-         results are used for nothing but pairing a strap. -->
+         BLUETOOTH_SCAN / BLUETOOTH_CONNECT / BLUETOOTH_ADVERTISE replaced them
+         in API 31 and are declared for the day targetSdk moves. `neverForLocation`
+         states what is already true — the scan filters on the heart rate service
+         UUID and the results are used for nothing but pairing a strap.
+
+         No maxSdkVersion on the legacy three. While targetSdk is 28, an API 31+
+         console grants the new Bluetooth permissions *by way of* the legacy
+         ones — capping those at 30 meant a Gen 7 console on Android 13 granted
+         nothing, and FTMS advertising threw a SecurityException that took the
+         whole app down with it. Cap them when targetSdk reaches 31, not before. -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
-    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" tools:targetApi="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" tools:targetApi="31" />
-    <!-- The switch button (SwitchBubble): a window over the streaming app, owned
-         by a foreground service so it, and the poll loop, survive STRIDE being
-         in the background. SYSTEM_ALERT_WINDOW has no runtime dialog; it is
-         granted in system settings or with
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" tools:targetApi="31" />
+    <!-- SYSTEM_ALERT_WINDOW does two jobs here. The switch button
+         (SwitchBubble) is a window over the streaming app, owned by a
+         foreground service so it, and the poll loop, survive STRIDE being in
+         the background. And on Android 10+ it is what lets BootReceiver open
+         the console at power-on, which is otherwise blocked as a background
+         activity start (seen on a Gen 7, Android 13). It has no runtime
+         dialog; it is granted in system settings or with
          `adb shell appops set dev.stride.hud SYSTEM_ALERT_WINDOW allow`. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -101,6 +111,17 @@
         <service
             android:name=".SwitchBubble"
             android:exported="false" />
+        <!-- Android 13 will not let adb enable the alias above, so the app does
+             it on adb's behalf. DUMP: held by the shell, unobtainable by any
+             installed app. See KioskReceiver. -->
+        <receiver
+            android:name=".KioskReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="dev.stride.hud.KIOSK" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".BootReceiver"

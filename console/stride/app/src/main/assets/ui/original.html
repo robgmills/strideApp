@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=1280,height=800,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>STRIDE</title>
 <style>
 /* ---------------------------------------------------------------------------
@@ -448,7 +448,7 @@ button.pulse{animation:pulse .9s ease-out 2}
       <div class="plans" id="plans"></div>
     </div>
 
-    <div class="foot" id="wFoot">Clip the safety key on first — the belt eases up to 2 km/h as soon as you choose.</div>
+    <div class="foot" id="wFoot">Clip the safety key on first — the belt eases up to <span data-u="warmup">2 km/h</span> as soon as you choose.</div>
     <button id="btnBack" class="back" style="display:none">← BACK</button>
     <button id="btnBegin" class="back begin" style="display:none">BEGIN →</button>
     <button id="btnSettings" class="gear">SETTINGS</button>
@@ -476,7 +476,7 @@ button.pulse{animation:pulse .9s ease-out 2}
   <div class="side right">
     <div class="label">Speed</div>
     <div class="value" id="speed">0.0</div>
-    <div class="unit">km/h</div>
+    <div class="unit" data-u="speed">km/h</div>
     <div class="target">target <b id="speedTarget">0.0</b></div>
     <div class="ticks" id="speedTicks"></div>
   </div>
@@ -487,7 +487,7 @@ button.pulse{animation:pulse .9s ease-out 2}
   <div class="phase" id="phase">
     <div class="pname" id="phaseName">Warm up</div>
     <div class="pclock" id="phaseClock">2:00</div>
-    <div class="pnote" id="phaseNote">easing in at 2 km/h</div>
+    <div class="pnote" id="phaseNote">easing in at <span data-u="warmup">2 km/h</span></div>
     <div class="pprev" id="phasePrev"></div>
     <div class="pbar"><i id="phaseBar"></i></div>
   </div>
@@ -542,7 +542,7 @@ button.pulse{animation:pulse .9s ease-out 2}
 
   <div class="strip">
     <div class="metric"><div class="k">Elapsed</div><div class="v" id="elapsed">0:00</div></div>
-    <div class="metric"><div class="k">Distance</div><div class="v"><span id="distance">0</span><small>m</small></div></div>
+    <div class="metric"><div class="k">Distance</div><div class="v"><span id="distance">0</span><small data-u="distm">m</small></div></div>
     <div class="metric"><div class="k">Calories</div><div class="v"><span id="calories">0</span><small>kcal</small></div></div>
     <div class="metric"><div class="k">Heart rate</div><div class="v"><span id="pulse">—</span><small>bpm</small></div></div>
     <div class="metric lapm" id="lapMetric"><div class="k" id="lapK">Lap 1</div><div class="v"><span id="lapTime">0:00</span><small id="lapPace"></small></div></div>
@@ -582,10 +582,10 @@ button.pulse{animation:pulse .9s ease-out 2}
     <div class="sumdate" id="sumDate" hidden>Date unknown: the console clock was not set during this workout.</div>
     <div class="cards">
       <div class="card"><div class="k">Time</div><div class="v" id="sumTime">0:00</div></div>
-      <div class="card"><div class="k">Distance</div><div class="v"><span id="sumDist">0</span><small>m</small></div></div>
+      <div class="card"><div class="k">Distance</div><div class="v"><span id="sumDist">0</span><small data-u="distm">m</small></div></div>
       <div class="card"><div class="k">Calories</div><div class="v"><span id="sumCal">0</span><small>kcal</small></div></div>
-      <div class="card"><div class="k">Avg speed</div><div class="v"><span id="sumAvg">0.0</span><small>km/h</small></div></div>
-      <div class="card"><div class="k">Max speed</div><div class="v"><span id="sumMax">0.0</span><small>km/h</small></div></div>
+      <div class="card"><div class="k">Avg speed</div><div class="v"><span id="sumAvg">0.0</span><small data-u="speed">km/h</small></div></div>
+      <div class="card"><div class="k">Max speed</div><div class="v"><span id="sumMax">0.0</span><small data-u="speed">km/h</small></div></div>
       <div class="card"><div class="k">Avg incline</div><div class="v"><span id="sumInc">0.0</span><small>%</small></div></div>
     </div>
     <div class="laptable"><table>
@@ -691,8 +691,8 @@ function buildPeople(){
   names.forEach(name => {
     const b = document.createElement('button');
     b.className = 'pick who';
-    b.innerHTML = '<span class="initial">' + name[0].toUpperCase() + '</span>' +
-                  '<span class="name">' + name + '</span>';
+    b.innerHTML = '<span class="initial">' + STRIDE.esc(name[0].toUpperCase()) + '</span>' +
+                  '<span class="name">' + STRIDE.esc(name) + '</span>';
     tap(b, () => pickWalker(name));
     box.appendChild(b);
   });
@@ -771,9 +771,11 @@ function showStep(n){
 function sparkline(cv, pts){
   const c = cv.getContext('2d'), w = cv.width, h = cv.height;
   c.clearRect(0,0,w,h);
-  // Room for the descents as well as the climbs.
-  const max = 12, min = -3;
-  const y = v => h - ((v - min)/(max - min))*(h-6) - 3;
+  // Room for the descents as well as the climbs, scaled to this board.
+  const lim = STRIDE.limits();
+  const max = lim.maxGrade || 12, min = Math.min(0, lim.minGrade || 0);
+  const span = Math.max(1, max - min);
+  const y = v => h - ((v - min)/span)*(h-6) - 3;
   c.beginPath();
   c.moveTo(0, h);
   pts.forEach((v,i) => c.lineTo(i/(pts.length-1)*w, y(v)));
@@ -805,7 +807,7 @@ function buildRouteStep(){
     const km = (r.distance_m || 0) / 1000 * (on ? 2 : 1);
     const up = on ? STRIDE.loopedClimb(r) : (r.climb_m || 0);
     b.innerHTML = '<div class="pn">' + STRIDE.esc(r.name || 'Route') + '</div>' +
-                  '<div class="pb">' + km.toFixed(2) + ' km · ' +
+                  '<div class="pb">' + STRIDE.kmText(km) + ' · ' +
                   Math.round(up) + ' m up' +
                   (on ? '<br>there and back' : '') + '</div>' +
                   STRIDE.loopMark(on);
@@ -890,8 +892,8 @@ tap($('btnDone'),   () => Stride.home());
 // back — you tell us. If it is still out, the next poll raises this again.
 tap($('btnDmkOk'),  () => Stride.ackDmk());
 
-stepper($('btnSpeedUp'),    d => Stride.speed(d),   0.1, 0.5);
-stepper($('btnSpeedDown'),  d => Stride.speed(-d),  0.1, 0.5);
+stepper($('btnSpeedUp'),    d => Stride.speed(STRIDE.speedStep(d)),   0.1, 0.5);
+stepper($('btnSpeedDown'),  d => Stride.speed(-STRIDE.speedStep(d)),  0.1, 0.5);
 stepper($('btnInclineUp'),  d => Stride.incline(d), 0.5, 0.5);
 stepper($('btnInclineDown'),d => Stride.incline(-d),0.5, 0.5);
 
@@ -1021,6 +1023,9 @@ setInterval(() => {
   const idle = performance.now() - lastTouch;
   const restful = shownMode === 'welcome' || shownMode === 'summary' || shownMode === null;
   if (!asleep && restful && idle > SLEEP_AFTER_MS){
+    // Settings sits above the sleep screen. Sleeping underneath it left a
+    // dimmed panel that taps on Settings could never wake, so close it first.
+    if (window.STRIDE_SETTINGS && STRIDE_SETTINGS.isOpen()) STRIDE_SETTINGS.close();
     asleep = true;
     $('sleep').classList.add('show');
     Stride.dim(true);
@@ -1417,22 +1422,21 @@ window.render = function(s){
   if (mode === 'summary'){ renderSummary(s); return; }
   if (mode === 'welcome') return;
 
-  $('speed').textContent   = nz(s.speed).toFixed(1);
+  $('speed').textContent   = STRIDE.spd(nz(s.speed));
   $('incline').textContent = nz(s.incline).toFixed(1);
-  $('speedTarget').textContent   = nz(s.targetSpeed).toFixed(1);
+  $('speedTarget').textContent   = STRIDE.spd(nz(s.targetSpeed));
   $('inclineTarget').textContent = nz(s.targetIncline).toFixed(1);
 
   $('elapsed').textContent  = mmss(nz(s.elapsed));
-  $('distance').textContent = nf(nz(s.distance));
+  $('distance').textContent = STRIDE.mi() ? STRIDE.miles(nz(s.distance)) : nf(nz(s.distance));
   $('calories').textContent = nf(nz(s.calories));
   $('pulse').textContent    = s.pulse ? s.pulse : '—';
 
-  // The machine's own range, as the board reports it, on 10 ticks each.
-  // These were 0..19 km/h and -3..+12 %, the C 1750's, on every treadmill.
+  // This board's reported speed and incline range, mapped onto 10 ticks each
   const lim = STRIDE.limits();
-  ticks($('speedTicks'),   10, Math.round(nz(s.speed) / lim.maxKph * 10));
-  ticks($('inclineTicks'), 10, Math.round(((nz(s.incline) - lim.minGrade) /
-                                           (lim.maxGrade - lim.minGrade)) * 10));
+  const gMin = Math.min(0, lim.minGrade || 0), gSpan = Math.max(1, (lim.maxGrade || 12) - gMin);
+  ticks($('speedTicks'),   10, Math.round(nz(s.speed) / (lim.maxKph || 19) * 10));
+  ticks($('inclineTicks'), 10, Math.round(((nz(s.incline) - gMin) / gSpan) * 10));
 
   // The chip says what you're *doing*. "running" is the internal name of the
   // active session state, which read as wrong on every walk. Colour still keys
@@ -1453,7 +1457,7 @@ window.render = function(s){
   if (mode === 'paused'){
     const where = [mmss(nz(s.elapsed)) + ' in'];
     if (s.segments) where.push(`${s.segmentLabel || 'segment ' + s.segment} · ${s.segment} of ${s.segments}`);
-    else where.push(nf(nz(s.distance)) + ' m');
+    else where.push(STRIDE.mi() ? STRIDE.miles(nz(s.distance)) + ' mi' : nf(nz(s.distance)) + ' m');
     where.push('the belt has stopped');
     $('pausedWhere').textContent = where.join(' · ');
   }
@@ -1533,8 +1537,9 @@ window.render = function(s){
     const next = session && s.nextSpeed > 0 ? ` · next ${s.nextSpeed.toFixed(1)} km/h` : '';
     $('segSub').textContent =
       `${s.plan} · ${s.segment} of ${s.segments} · ${s.segmentLeftIsDistance
-        ? (s.segmentLeft >= 1000 ? (s.segmentLeft/1000).toFixed(2) + ' km'
-                                 : Math.round(s.segmentLeft || 0) + ' m')
+        ? (STRIDE.mi() ? STRIDE.miles(s.segmentLeft || 0) + ' mi'
+                       : s.segmentLeft >= 1000 ? (s.segmentLeft/1000).toFixed(2) + ' km'
+                       : Math.round(s.segmentLeft || 0) + ' m')
         : mmss(s.segmentLeft || 0)} left${next}`;
 
     // Suggested pace, and whether the hill is still the plan's to move.
@@ -1554,8 +1559,8 @@ window.render = function(s){
       const delta = (s.suggestPace - (s.targetSpeed || 0));
       const verb = delta > 0.15 ? 'lift to' : delta < -0.15 ? 'ease to' : 'hold';
       el.innerHTML = verb === 'hold'
-        ? `hold <b>${s.suggestPace.toFixed(1)}</b> km/h`
-        : `${verb} <b>${s.suggestPace.toFixed(1)}</b> km/h`;
+        ? `hold <b>${STRIDE.spd(s.suggestPace)}</b> ${STRIDE.spdUnit()}`
+        : `${verb} <b>${STRIDE.spd(s.suggestPace)}</b> ${STRIDE.spdUnit()}`;
       el.classList.toggle('hand', !s.inclineAuto);
       if (!s.inclineAuto) el.innerHTML += ' · incline yours until the next stretch';
     } else {
@@ -1626,10 +1631,10 @@ function renderSummary(s){
   $('sumHead').textContent = walker ? ('Nice work, ' + walker) : 'Nice work';
   $('sumSub').textContent  = kind + ' complete';
   $('sumTime').textContent = mmss(nz(s.elapsed));
-  $('sumDist').textContent = nf(nz(s.distance));
+  $('sumDist').textContent = STRIDE.mi() ? STRIDE.miles(nz(s.distance)) : nf(nz(s.distance));
   $('sumCal').textContent  = nf(nz(s.calories));
-  $('sumAvg').textContent  = nz(s.avgSpeed).toFixed(1);
-  $('sumMax').textContent  = nz(s.maxSpeed).toFixed(1);
+  $('sumAvg').textContent  = STRIDE.spd(nz(s.avgSpeed));
+  $('sumMax').textContent  = STRIDE.spd(nz(s.maxSpeed));
   $('sumInc').textContent  = nz(s.avgIncline).toFixed(1);
   const laps = s.laps || [];
   document.querySelector('#screenSummary .summary').classList.toggle('haslaps', laps.length > 0);

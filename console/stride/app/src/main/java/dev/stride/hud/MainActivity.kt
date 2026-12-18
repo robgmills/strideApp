@@ -91,6 +91,10 @@ class MainActivity : Activity() {
 
         /** How long the lap readout shows the lap a press just closed. */
         const val LAP_FLASH_MS = 3000L
+        /** Where treadmill fields may live, in the order they are tried. */
+        val DEVICE_CANDIDATES = listOf(
+            FitPro.Dev.TREADMILL, FitPro.Dev.INCLINE_TRAINER, FitPro.Dev.MAIN,
+        )
 
         /** Request code for the location permission a BLE scan needs. */
         const val SCAN_PERMISSION = 1
@@ -127,6 +131,14 @@ class MainActivity : Activity() {
          *  to reach 6.5. Grade is deliberately not quantised — its step size is
          *  not settled here and incline is not what was reported broken. */
         const val KPH_STEP = 0.1
+        const val KM_PER_MI = 1.609344
+
+        /** How long after the app's own stop the board-mode runaway check stands down. */
+        const val STOP_GRACE_MS = 3_000L
+
+        /** iFit's atomic warm-up start speed (1.0 mph), used as fallback on
+         *  FitPro 1 boards that refuse RUNNING directly from IDLE. */
+        const val IFIT_START_KPH = 1.6
 
         /**
          * What a session is called, now that there is only one kind.
@@ -203,6 +215,10 @@ class MainActivity : Activity() {
          * a new connection.
          */
         const val SILENCE_MS = 5_000L
+        /** How long a FitPro 2 belt gets to coast to a halt after a stop. */
+        const val FP2_STOP_SETTLE_MS = 6_000L
+        /** Poll loop silent this long mid-workout: release the board. See watchdog(). */
+        const val WATCHDOG_MS = 3_000L
 
         /** How long to leave between two attempts at rebuilding the transport.
          *  Nothing about a silent board is urgent enough to retry at poll rate. */
@@ -471,7 +487,14 @@ class MainActivity : Activity() {
     /** Kept so [onDestroy] can wait for the loop to let go of USB before it
      *  sends the last stop itself. Two threads on one endpoint mix frames. */
     private var pollThread: Thread? = null
+    /** A usb-wait thread is alive. See [acquireBoard]. */
+    @Volatile private var acquiring = false
     @Volatile private var deviceId: Byte = FitPro.Dev.TREADMILL
+    /** Set when the board is a Gen 7 (FitPro 2). Null means FitPro 1. */
+    @Volatile private var fp2: FitPro2Board? = null
+    /** When a stop was last queued for a FitPro 2 board. See enforceStopped. */
+    private var fp2StopAt = 0L
+    private var debugHookReceiver: BroadcastReceiver? = null
     @Volatile private var targetKph = 0.0
     @Volatile private var targetGrade = 0.0
     @Volatile private var fanState = 0
@@ -503,6 +526,14 @@ class MainActivity : Activity() {
      *  that came off a good frame — what the HUD keeps showing while the board
      *  is refusing. */
     private var writeTries = 0
+    /** The board's own speed setpoint (field 0) as last read. */
+    @Volatile private var lastBoardKph = 0.0
+    /** When the app itself last commanded a stop (pause / end / home). */
+    @Volatile private var stopAskedAt = 0L
+    /** Results was sent as a bridge from Pause to Idle; follow with Idle once it lands. */
+    @Volatile private var idleAfterResults = false
+    /** Atomic {KPH, GRADE, WARM_UP} fallback for boards that refuse RUNNING from IDLE. */
+    @Volatile private var startFrame: Map<FitPro.Field, Double>? = null
     @Volatile private var lastSnap: Snapshot? = null
     /** Null until the board has answered a fan read once. Stays null on a board
      *  that does not report fan state, and the HUD keeps its local value. */
@@ -510,6 +541,11 @@ class MainActivity : Activity() {
 
     /** Snap to a step grid, killing float drift like 6.500000000000001. */
     private fun quantise(v: Double, step: Double) = Math.round(v / step) * step
+
+    /** In miles mode speeds snap to a 0.1 mph grid; the board still gets km/h. */
+    private fun quantiseKph(kph: Double): Double =
+        if (cfg.metric()) quantise(kph, KPH_STEP)
+        else quantise(kph / KM_PER_MI, 0.1) * KM_PER_MI
 
     /**
      * Average pace for the session, km/h, from distance over time.
@@ -865,9 +901,14 @@ class MainActivity : Activity() {
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != ACTION_USB_PERMISSION) return
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            // Ask the manager rather than trust the extras alone, so a reply
+            // that arrives without them still gets the right answer.
             val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-            if (granted && device != null) start(device) else Log.w(TAG, "usb permission denied")
+                ?: conn.findDevice()
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
+                (device != null && conn.hasPermission(device))
+            if (granted && device != null) { if (!running) start(device) }
+            else Log.w(TAG, "usb permission denied — will ask again when STRIDE is next on screen")
         }
     }
 
@@ -1061,6 +1102,8 @@ class MainActivity : Activity() {
         /** Belt to a halt, timer held. The board's own Pause is the legal exit
          *  from Running — writing Idle while running is silently ignored. */
         @JavascriptInterface fun pause() {
+            stopAskedAt = SystemClock.elapsedRealtime()
+            startFrame = null
             // Pressed again while the belt is still easing down: that is
             // somebody asking a second time, and the answer to asking twice is
             // the stop they would have got before any of this existed.
@@ -1068,7 +1111,6 @@ class MainActivity : Activity() {
                 stopping = false
                 targetKph = 0.0
                 pendingWrite = mapOf(
-                    FitPro.Field.KPH to 0.0,
                     FitPro.Field.WORKOUT_MODE to FitPro.Mode.PAUSE.toDouble(),
                 )
                 Log.i(TAG, "stop pressed again — stopping the belt outright")
@@ -1096,7 +1138,6 @@ class MainActivity : Activity() {
             }
             targetKph = 0.0
             pendingWrite = mapOf(
-                FitPro.Field.KPH to 0.0,
                 FitPro.Field.WORKOUT_MODE to FitPro.Mode.PAUSE.toDouble(),
             )
             repaint()
@@ -1197,6 +1238,11 @@ class MainActivity : Activity() {
          * this is the cheap second attempt at the moment the screen changes.
          */
         @JavascriptInterface fun home() {
+            // Taken before anything is reset: is there a belt that may still be
+            // turning? Mid-walk, in the cool-down, or still winding down.
+            val wasMoving = Session.isMoving(session) || stopping || beltStillKph() >= STOPPED_KPH
+            stopAskedAt = SystemClock.elapsedRealtime()
+            startFrame = null
             session = Session.WELCOME
             workout = "none"
             abandonRecording()
@@ -1215,14 +1261,18 @@ class MainActivity : Activity() {
                 parkDeckAndFan()
             }
             targetKph = 0.0
+            // IDLE is not a legal exit from running: the board ignores it (FitPro 1)
+            // or its effect on a moving belt is unproven (FitPro 2). PAUSE stops a
+            // moving belt cleanly, and IDLE follows once it has stopped — see idleStep.
             pendingWrite = buildMap {
-                put(FitPro.Field.KPH, 0.0)
-                put(FitPro.Field.WORKOUT_MODE, FitPro.Mode.IDLE.toDouble())
+                put(FitPro.Field.WORKOUT_MODE,
+                    (if (wasMoving) FitPro.Mode.PAUSE else FitPro.Mode.IDLE).toDouble())
                 // Only when we are the ones levelling the deck. An incline set
                 // by hand on the summary screen is a choice about the next
                 // walk, and DONE is not the moment to throw it away.
                 if (parked) put(FitPro.Field.GRADE, 0.0)
             }
+            idleWhenStopped = wasMoving
             repaint()
         }
 
@@ -1251,7 +1301,9 @@ class MainActivity : Activity() {
                 Log.i(TAG, "session: speed stepped down to a stop by hand")
             }
             rampTo = 0.0; rampReason = ""   // manual control abandons the ramp
-            var next = targetKph + delta
+            // In miles mode step from the shown 0.1 mph value so taps never skip.
+            var next = if (cfg.metric()) targetKph + delta
+                       else (quantise(targetKph / KM_PER_MI, 0.1) + quantise(delta / KM_PER_MI, 0.1)) * KM_PER_MI
             // Below the machine's minimum there is no "slow", only stopped —
             // so stepping down out of the bottom of the range means stop, and
             // stepping up out of zero jumps straight to the minimum.
@@ -1530,7 +1582,8 @@ class MainActivity : Activity() {
         @JavascriptInterface fun about(): String = JSONObject()
             .put("version", BuildConfig.VERSION_NAME)
             .put("build", BuildConfig.VERSION_CODE)
-            .put("board", "FitPro · device 0x%02x".format(deviceId))
+            .put("board", fp2?.let { "FitPro 2 · ${it.model.ifEmpty { "Gen 7" }}" }
+                ?: "FitPro · device 0x%02x".format(deviceId))
             .put("android", android.os.Build.VERSION.RELEASE)
             .toString()
 
@@ -1584,8 +1637,11 @@ class MainActivity : Activity() {
         @JavascriptInterface fun dim(on: Boolean) {
             runOnUiThread {
                 window.attributes = window.attributes.apply {
-                    screenBrightness = if (on) 0.02f else
-                        WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    // Waking goes back to STRIDE's own Brightness, not to "no
+                    // override": that hands the panel to the system setting,
+                    // which STRIDE never sets and which can be 0, leaving the
+                    // screen near-black after every sleep.
+                    screenBrightness = if (on) 0.02f else cfg.brightness()
                 }
             }
         }
@@ -1816,13 +1872,16 @@ class MainActivity : Activity() {
             // "Commanded zero", not "stopped". The belt takes a moment to come
             // to rest, and the write that tells it to may not even arrive —
             // see enforceStopped, which is what actually finishes the job.
+            stopAskedAt = SystemClock.elapsedRealtime()
             Log.i(TAG, "wind-down complete — commanding stop")
             // A workout that ended while the belt was still easing down left
             // its tidy-up to us — see finishWorkout. It goes out behind the
             // stop, never in front of it.
             if (session == Session.SUMMARY) parkDeckAndFan()
+            // PAUSE travels alone: boards that reject KPH=0 (Elite 900, City T7,
+            // ProForm 600i/PFTL79720, X22i) reject a whole multi-field frame over
+            // one invalid field, which silently dropped PAUSE and left belts moving.
             return mapOf(
-                FitPro.Field.KPH to 0.0,
                 FitPro.Field.WORKOUT_MODE to FitPro.Mode.PAUSE.toDouble(),
             )
         }
@@ -1868,11 +1927,28 @@ class MainActivity : Activity() {
      * larger means a broken field reading zero can no longer outvote a moving
      * belt, which is exactly how the net came to be dead.
      */
-    private fun beltStillKph(): Double = maxOf(lastActualKph, idleBeltKph)
+    private fun beltStillKph(): Double = maxOf(lastActualKph, idleBeltKph, boardDrivenKph())
+
+    /**
+     * The board's own word that it is driving the belt: a running mode with a
+     * non-zero setpoint. Catches a belt left moving on app relaunch on the very
+     * first poll, even when ActualKph reads 0 and before the odometer ticks 2 m.
+     */
+    private fun boardDrivenKph(): Double {
+        if (SystemClock.elapsedRealtime() - stopAskedAt < STOP_GRACE_MS) return 0.0
+        return when (lastBoardMode) {
+            FitPro.Mode.RUNNING, FitPro.Mode.WARM_UP, FitPro.Mode.COOL_DOWN, FitPro.Mode.RESUME -> lastBoardKph
+            else -> 0.0
+        }
+    }
 
     private fun enforceStopped(actualKph: Double): Map<FitPro.Field, Double>? {
         if (Session.isMoving(session)) return null
         if (actualKph < STOPPED_KPH) return null
+        // FitPro 2 only. Its belt reading is real, so a STOP is seen while the
+        // belt is still coasting to a halt. Give a freshly commanded stop time
+        // to land before calling it a runaway.
+        if (fp2 != null && SystemClock.elapsedRealtime() - fp2StopAt < FP2_STOP_SETTLE_MS) return null
         // A wind-down *is* the stop being carried out, deliberately gradually —
         // slamming zero over it would undo the one thing it exists for. Bounded,
         // because this is the net and the net cannot be held off for ever: a
@@ -2030,6 +2106,8 @@ class MainActivity : Activity() {
      * from it.
      */
     private fun finishWorkout() {
+        stopAskedAt = SystemClock.elapsedRealtime()
+        startFrame = null
         if (Session.isMoving(session)) {
             accumulatedMs += SystemClock.elapsedRealtime() - activeSince
         }
@@ -2067,7 +2145,6 @@ class MainActivity : Activity() {
         // here — and it must not be left out of the write parkDeckAndFan
         // queued, which would drop it.
         pendingWrite = mapOf(
-            FitPro.Field.KPH to 0.0,
             FitPro.Field.GRADE to 0.0,
             FitPro.Field.WORKOUT_MODE to FitPro.Mode.PAUSE.toDouble(),
         )
@@ -2696,60 +2773,174 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Wait for the control board to show up on the USB bus.
+     * Wait for the control board to show up on the USB bus, and for permission
+     * to use it.
      *
      * It is not always there: it has been seen to drop off the bus entirely and
      * only re-enumerate after a console reboot. Failing once and giving up left
      * the HUD looking alive but permanently disconnected, so keep looking.
+     *
+     * The permission question can also go unanswered. At boot the board is
+     * often already attached, STRIDE asks, and a second later BootReceiver
+     * brings this activity to the front again, which takes the dialog away
+     * without a result. Asking once then meant never connecting until STRIDE
+     * was restarted. So: one waiter at a time, and a question that vanished
+     * without an answer is asked again.
      */
     private fun acquireBoard() {
+        if (acquiring || running) return
+        acquiring = true
         thread(name = "usb-wait") {
-            var announced = false
-            while (running.not() && !isFinishing) {
-                val device = conn.findDevice()
-                if (device == null) {
-                    if (!announced) {
-                        Log.e(TAG, "control board not on the USB bus — waiting. " +
-                                "(is com.ifit.eru enabled again? does the console need a reboot?)")
-                        announced = true
+            try {
+                var announced = false
+                while (!running && !isFinishing) {
+                    val device = conn.findDevice()
+                    if (device == null) {
+                        if (!announced) {
+                            Log.e(TAG, "control board not on the USB bus — waiting. " +
+                                    "(is com.ifit.eru enabled again? does the console need a reboot?)")
+                            announced = true
+                        }
+                        Thread.sleep(5000)
+                        continue
                     }
-                    Thread.sleep(5000)
-                    continue
+                    if (conn.hasPermission(device)) {
+                        runOnUiThread { if (!running) start(device) }
+                        return@thread
+                    }
+                    // Must be MUTABLE on API 31+: UsbManager fills in EXTRA_DEVICE
+                    // and EXTRA_PERMISSION_GRANTED on reply, and an immutable
+                    // intent arrives with neither (reading as denied).
+                    val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                    val pi = PendingIntent.getBroadcast(
+                        this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName), flags
+                    )
+                    Log.i(TAG, "usb: asking for permission to use the board")
+                    runOnUiThread {
+                        (getSystemService(Context.USB_SERVICE) as UsbManager)
+                            .requestPermission(device, pi)
+                    }
+                    // A grant arrives through permissionReceiver; this loop only
+                    // notices it, or notices that nothing happened. While the
+                    // dialog is up this activity has no window focus, so keep
+                    // waiting then and questions never stack. Focus also comes
+                    // back a moment before a grant lands, so only ask again once
+                    // focus has been held for a few seconds with still no answer.
+                    var waited = 0
+                    var focusedFor = 0
+                    while (!running && !isFinishing && !conn.hasPermission(device) &&
+                           (waited < 20 || focusedFor < 4)) {
+                        Thread.sleep(1000); waited++
+                        focusedFor = if (hasWindowFocus()) focusedFor + 1 else 0
+                    }
+                    if (conn.hasPermission(device)) {
+                        runOnUiThread { if (!running) start(device) }
+                        return@thread
+                    }
                 }
-                if (conn.hasPermission(device)) {
-                    runOnUiThread { start(device) }
-                    return@thread
-                }
-                val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_IMMUTABLE else 0
-                val pi = PendingIntent.getBroadcast(
-                    this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName), flags
-                )
-                runOnUiThread {
-                    (getSystemService(Context.USB_SERVICE) as UsbManager)
-                        .requestPermission(device, pi)
-                }
-                return@thread
+            } finally {
+                acquiring = false
             }
         }
     }
 
     private fun start(device: UsbDevice) {
+        if (running) return
         val err = conn.open(device)
         if (err != null) { Log.e(TAG, "open failed: $err"); return }
         running = true
         pollThread = thread(name = "fitpro-poll") { pollLoop() }
+        thread(name = "fitpro-watchdog") { watchdog() }
+        registerDebugHooks()
+    }
+
+    /* ---------------------------------------------------------------- *
+     * Watchdog — FitPro 2
+     * ---------------------------------------------------------------- *
+     *
+     * On a Gen 7 board, if the poll loop stalls mid-workout while still
+     * holding the USB interface, the belt runs on until the safety key is
+     * pulled; releasing the USB interface stops the belt immediately. This
+     * separate thread watches pollBeat and releases the board after WATCHDOG_MS.
+     */
+    @Volatile private var pollBeat = 0L
+    @Volatile private var debugStallMs = 0L
+    @Volatile private var watchdogTripped = false
+    /** Setup and reacquire legitimately take seconds; the watchdog stands down. */
+    @Volatile private var pollBusy = false
+
+    private fun registerDebugHooks() {
+        if (!BuildConfig.DEBUG || debugHookReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                debugStallMs = i.getLongExtra("ms", 8000L).coerceIn(0L, 30_000L)
+            }
+        }
+        val f = IntentFilter("dev.stride.hud.DEBUG_STALL_POLL")
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(r, f)
+        debugHookReceiver = r
+    }
+
+    private fun watchdog() {
+        while (running) {
+            Thread.sleep(500)
+            if (fp2 == null || pollBusy || pollBeat == 0L || !conn.isOpen) continue
+            if (!Session.isMoving(session)) continue
+            val stalled = SystemClock.elapsedRealtime() - pollBeat
+            if (stalled < WATCHDOG_MS) continue
+            Log.e(TAG, "watchdog: poll loop silent for ${stalled} ms mid-workout — releasing the board to stop the belt")
+            recordIncident("WATCHDOG: poll loop silent ${stalled} ms in ${Session.name(session)} — board released, belt stopped")
+            watchdogTripped = true
+            conn.close()
+        }
+    }
+
+    private fun afterWatchdog() {
+        watchdogTripped = false
+        if (Session.isMoving(session)) {
+            accumulatedMs += SystemClock.elapsedRealtime() - activeSince
+            session = Session.PAUSED
+            phaseEndsAt = 0L
+        }
+        targetKph = 0.0
+        stopping = false
+        pausedKph = 0.0
+        rampTo = 0.0
+        rampReason = ""
+        stopAskedAt = SystemClock.elapsedRealtime()
+        pendingWrite = mapOf(
+            FitPro.Field.WORKOUT_MODE to FitPro.Mode.PAUSE.toDouble(),
+        )
+        lastReacquireMs = 0L
+        repaint(boardOk = false)
     }
 
     private fun pollLoop() {
-        if (!resolveDeviceId()) { Log.e(TAG, "board did not answer on 4 or 2"); return }
-        // Before anything else. A locked board refuses reads too, so limits,
-        // telemetry and every workout command all depend on this.
-        unlockWithRetries()
-        readLimits()
-        readSleepConfig()
+        if (conn.isFitPro2) {
+            // Gen 7. Its own start-up, and nothing below that speaks FitPro 1
+            // may run against it: a FitPro 1 frame's length byte lands in
+            // FitPro 2's message type slot, and a 9-byte one means BOOTLOADER.
+            if (!startFitPro2()) { Log.e(TAG, "FitPro 2 board did not come up"); return }
+        } else {
+            if (!resolveDeviceId()) { Log.e(TAG, "board did not answer on any of $DEVICE_CANDIDATES"); return }
+            // Before anything else. A locked board refuses reads too, so limits,
+            // telemetry and every workout command all depend on this.
+            unlockWithRetries()
+            readLimits()
+            readSleepConfig()
+        }
 
         var rejects = 0
         while (running) {
+            pollBeat = SystemClock.elapsedRealtime()
+            if (watchdogTripped) afterWatchdog()
+            if (BuildConfig.DEBUG && debugStallMs > 0) {
+                val ms = debugStallMs
+                debugStallMs = 0
+                Log.w(TAG, "debug: stalling the poll loop for $ms ms")
+                Thread.sleep(ms)
+            }
             // enforceStopped comes first and outranks everything, including a
             // queued write: nothing is more important than a belt that should
             // not be moving.
@@ -2768,9 +2959,52 @@ class MainActivity : Activity() {
              * not act on a speed write while the console is IDLE. Mode first,
              * then the speed it enables — and if the mode is refused, the
              * speed is still queued rather than lost with it. */
+            // Mode routing cleanup & cold-start interlock clear (FitPro 1 only):
+            //  - Drop a redundant WORKOUT_MODE write matching the board's current mode.
+            //  - Drop KPH=0.0 while paused/results/idle (many boards reject it while
+            //    keeping lone GRADE writes valid so the deck can still level).
+            //  - Finish a Pause → Results → Idle detour once Results has landed.
+            //  - Clear IDLE_MODE_LOCKOUT=0 before belt-starting writes.
+            if (fp2 == null) {
+                val bm = lastBoardMode
+                val pw = pendingWrite
+                if (pw != null && pw !== startFrame && bm != null) {
+                    var w: Map<FitPro.Field, Double> = pw
+                    val want = w[FitPro.Field.WORKOUT_MODE]?.toInt()
+                    if (want != null && want == bm) w = w - FitPro.Field.WORKOUT_MODE
+                    val ending = want == null || want == FitPro.Mode.PAUSE ||
+                        want == FitPro.Mode.RESULTS || want == FitPro.Mode.IDLE
+                    if ((bm == FitPro.Mode.PAUSE || bm == FitPro.Mode.RESULTS || bm == FitPro.Mode.IDLE) &&
+                        ending && w[FitPro.Field.KPH] == 0.0) {
+                        w = w - FitPro.Field.KPH
+                    }
+                    if (w != pw) pendingWrite = if (w.isEmpty()) null else w
+                }
+                if (pendingWrite == null && idleAfterResults && bm == FitPro.Mode.RESULTS) {
+                    pendingWrite = mapOf(FitPro.Field.WORKOUT_MODE to FitPro.Mode.IDLE.toDouble())
+                    idleAfterResults = false
+                    Log.i(TAG, "stop: board in Results — sending Idle")
+                }
+                if (writeTries == 0) {
+                    pendingWrite?.get(FitPro.Field.WORKOUT_MODE)?.toInt()?.let { m ->
+                        if (m == FitPro.Mode.RUNNING || m == FitPro.Mode.WARM_UP || m == FitPro.Mode.RESUME) {
+                            val lr = conn.exchange(
+                                FitPro.readWrite(deviceId, emptyList(),
+                                    mapOf(FitPro.Field.IDLE_MODE_LOCKOUT to 0.0))
+                            )
+                            Log.i(TAG, "belt start: cleared IDLE_MODE_LOCKOUT -> " +
+                                    (lr?.let { FitPro.rejectReason(it, emptyList()) ?: "ok" } ?: "no reply"))
+                        }
+                    }
+                }
+            }
+
             var queued = pendingWrite
+            if (fp2 != null && queued?.get(FitPro.Field.WORKOUT_MODE)?.toInt() == FitPro.Mode.PAUSE) {
+                fp2StopAt = SystemClock.elapsedRealtime()
+            }
             var rest: Map<FitPro.Field, Double>? = null
-            if (queued != null && queued.size > 1 &&
+            if (queued != null && queued.size > 1 && queued !== startFrame &&
                 queued.containsKey(FitPro.Field.WORKOUT_MODE)) {
                 rest = queued.filterKeys { it != FitPro.Field.WORKOUT_MODE }
                 queued = mapOf(FitPro.Field.WORKOUT_MODE to
@@ -2780,11 +3014,45 @@ class MainActivity : Activity() {
             val writes = enforceStopped(beltStillKph())
                 ?: enforceLevel(lastActualGrade)
                 ?: enforceFanOff()
-                ?: queued ?: decelStep() ?: rampStep()
+                ?: queued ?: decelStep() ?: rampStep() ?: idleStep()
 
             if (writes != null) lastWriteMs = SystemClock.elapsedRealtime()
-            val reply = conn.exchange(FitPro.readWrite(deviceId, READS, writes ?: emptyMap()))
-            if (reply == null) {
+
+            // Both protocols come down to the same three outcomes — silence, a
+            // refusal, or a set of FitPro 1 field values — so all safety logic
+            // downstream is shared.
+            val board = fp2
+            var reply: ByteArray? = null
+            val outcome: FitPro2Board.Result = if (board != null) {
+                board.cycle(writes, minKph)
+            } else {
+                reply = conn.exchange(FitPro.readWrite(deviceId, READS, writes ?: emptyMap()))
+                when {
+                    reply == null -> FitPro2Board.Result.Silent
+                    // The board asking to be unlocked is not a dropped frame — it is a
+                    // request, and the only correct answer is to authenticate again.
+                    FitPro.isSecurityBlock(reply) -> {
+                        lastReplyMs = SystemClock.elapsedRealtime()
+                        boardLocked = true
+                        if (unlockAttempts == 0 || SystemClock.elapsedRealtime() - lastUnlockMs > UNLOCK_RETRY_MS) {
+                            unlockAttempts++
+                            lastUnlockMs = SystemClock.elapsedRealtime()
+                            Log.w(TAG, "board locked (attempt $unlockAttempts) — authenticating again")
+                            if (unlockWithRetries()) {
+                                rejects = 0
+                                unlockAttempts = 0
+                            }
+                        }
+                        Thread.sleep(POLL_MS)
+                        continue
+                    }
+                    else -> FitPro.rejectReason(reply, READS)
+                        ?.let { FitPro2Board.Result.Rejected(it) }
+                        ?: FitPro2Board.Result.Values(FitPro.parse(reply, READS))
+                }
+            }
+
+            if (outcome is FitPro2Board.Result.Silent) {
                 // Same rule as the reject path below: a board that has stopped
                 // answering is a reason to say so, not a reason to stop
                 // drawing. This one used to fall straight through to the sleep
@@ -2808,32 +3076,12 @@ class MainActivity : Activity() {
             }
             lastReplyMs = SystemClock.elapsedRealtime()
 
-            // The board asking to be unlocked is not a dropped frame — it is a
-            // request, and the only correct answer is to authenticate again.
-            // Ignoring it costs everything: reads are refused too, so the HUD
-            // goes quiet, every workout command is silently rejected, and the
-            // console can still navigate while being unable to act.
-            if (FitPro.isSecurityBlock(reply)) {
-                boardLocked = true
-                if (unlockAttempts == 0 || SystemClock.elapsedRealtime() - lastUnlockMs > UNLOCK_RETRY_MS) {
-                    unlockAttempts++
-                    lastUnlockMs = SystemClock.elapsedRealtime()
-                    Log.w(TAG, "board locked (attempt $unlockAttempts) — authenticating again")
-                    if (unlockWithRetries()) {
-                        rejects = 0
-                        unlockAttempts = 0
-                    }
-                }
-                Thread.sleep(POLL_MS)
-                continue
-            }
-
-            val why = FitPro.rejectReason(reply, READS)
-            if (why != null) {
+            if (outcome is FitPro2Board.Result.Rejected) {
+                val why = outcome.reason
                 // Log the first few and then every hundredth — a persistent
                 // reject reason is a real signal, a lone one is just noise.
                 if (rejects < 5 || rejects % 100 == 0) {
-                    Log.w(TAG, "dropped frame ($why): ${FitPro.hex(reply)}")
+                    Log.w(TAG, "dropped frame ($why)" + (reply?.let { ": ${FitPro.hex(it)}" } ?: ""))
                 }
                 rejects++
 
@@ -2847,13 +3095,47 @@ class MainActivity : Activity() {
                 // console spent twelve minutes retrying it at 5 Hz.
                 if (queued != null && writes === queued) {
                     writeTries++
-                    if (writeTries > WRITE_TRIES) {
+                    val wantMode = queued[FitPro.Field.WORKOUT_MODE]?.toInt()
+                    val bm = lastBoardMode
+                    if (fp2 == null && why == "status:failed" && wantMode == FitPro.Mode.IDLE && bm == FitPro.Mode.PAUSE && writeTries == 1) {
+                        // Boards like X22i and ProForm MP10-ARGON refuse Pause -> Idle
+                        // directly and require Pause -> Results -> Idle.
+                        Log.i(TAG, "stop: board refused Idle from Pause — detouring via Results")
+                        pendingWrite = mapOf(FitPro.Field.WORKOUT_MODE to FitPro.Mode.RESULTS.toDouble())
+                        idleAfterResults = true
+                        writeTries = 0
+                    } else if (fp2 == null && why == "status:failed" && wantMode == FitPro.Mode.RUNNING && bm == FitPro.Mode.PAUSE && writeTries == 1) {
+                        // Some FitPro 1 boards (ProForm MP10-ARGON) expect Resume(13) from Pause.
+                        Log.i(TAG, "resume: board refused Running from Pause — trying Resume(13)")
+                        pendingWrite = mapOf(FitPro.Field.WORKOUT_MODE to FitPro.Mode.RESUME.toDouble())
+                        writeTries = 0
+                    } else if (fp2 == null && why == "status:failed" && wantMode == FitPro.Mode.RUNNING && bm == FitPro.Mode.IDLE &&
+                               startFrame == null && writeTries == 2) {
+                        // Some boards (ProForm MP10-ARGON) refuse Running straight from Idle
+                        // and require iFit's atomic {KPH, GRADE, WARM_UP} start frame first.
+                        val kph = IFIT_START_KPH.coerceIn(minKph, maxKph)
+                        targetKph = kph
+                        startFrame = mapOf(
+                            FitPro.Field.KPH to kph,
+                            FitPro.Field.GRADE to 0.0,
+                            FitPro.Field.WORKOUT_MODE to FitPro.Mode.WARM_UP.toDouble(),
+                        )
+                        pendingWrite = startFrame
+                        writeTries = 0
+                        Log.i(TAG, "start: board refused Running from Idle — trying atomic WarmUp at ${"%.2f".format(kph)} km/h")
+                    } else if (writeTries > WRITE_TRIES) {
                         Log.w(TAG, "giving up on a write the board keeps refusing ($why): " +
                                    queued.keys.joinToString { it.name })
-                        // A refused mode change must not take the rest of the
-                        // command down with it. The speed still wants sending.
-                        pendingWrite = rest
                         writeTries = 0
+                        if (queued === startFrame && bm == FitPro.Mode.IDLE) {
+                            startFrame = null
+                            abortStart("board refused to start ($why)")
+                        } else {
+                            // A refused mode change must not take the rest of the
+                            // command down with it. The speed still wants sending.
+                            if (wantMode == FitPro.Mode.RESULTS) idleAfterResults = false
+                            pendingWrite = rest
+                        }
                     }
                 }
 
@@ -2881,9 +3163,16 @@ class MainActivity : Activity() {
             // the command rather than clearing the queue — the speed that was
             // asked for alongside it still has to be sent, on the very next
             // poll, now that the board is in a state that will accept it.
-            if (queued != null && writes === queued) pendingWrite = rest
+            if (queued != null && writes === queued) {
+                pendingWrite = rest
+                if (queued === startFrame) {
+                    startFrame = null
+                    pendingWrite = mapOf(FitPro.Field.WORKOUT_MODE to FitPro.Mode.RUNNING.toDouble())
+                    Log.i(TAG, "start: board accepted WarmUp — sending Running")
+                }
+            }
 
-            val v = FitPro.parse(reply, READS).filter { (f, value) ->
+            val v = (outcome as FitPro2Board.Result.Values).v.filter { (f, value) ->
                 // Reject anything outside what the machine says it can do.
                 when (f) {
                     FitPro.Field.ACTUAL_KPH, FitPro.Field.KPH ->
@@ -2910,7 +3199,7 @@ class MainActivity : Activity() {
             // Physical presses still come through: they are not writes of ours,
             // so nothing is holding the window open.
             if (writes == null && SystemClock.elapsedRealtime() - lastWriteMs > FOLLOW_SETTLE_MS) {
-                v[FitPro.Field.KPH]?.let { targetKph = quantise(it, KPH_STEP) }
+                v[FitPro.Field.KPH]?.let { targetKph = quantiseKph(it) }
                 v[FitPro.Field.GRADE]?.let { targetGrade = it }
             }
 
@@ -2932,6 +3221,19 @@ class MainActivity : Activity() {
 
             Thread.sleep(POLL_MS)
         }
+    }
+
+    /** HOME paused a moving belt; IDLE goes once it has stopped. See home(). */
+    @Volatile private var idleWhenStopped = false
+
+    private fun idleStep(): Map<FitPro.Field, Double>? {
+        if (!idleWhenStopped) return null
+        if (Session.isMoving(session)) { idleWhenStopped = false; return null }
+        if (beltStillKph() >= STOPPED_KPH) return null
+        idleWhenStopped = false
+        pendingWrite = mapOf(FitPro.Field.WORKOUT_MODE to FitPro.Mode.IDLE.toDouble())
+        Log.i(TAG, "home: belt stopped — board back to idle")
+        return null
     }
 
     /**
@@ -3020,6 +3322,7 @@ class MainActivity : Activity() {
         // then stays up until acknowledged, and re-arms instantly if 8 recurs.
         val keyOut = boardMode == FitPro.Mode.DMK
         if (keyOut) dmkLatched = true
+        val prevBoardMode = lastBoardMode
         if (boardMode != null && boardMode != lastBoardMode) {
             Log.i(TAG, "board WorkoutMode -> $boardMode (${FitPro.Mode.name(boardMode)})")
             val was = lastBoardMode
@@ -3048,6 +3351,23 @@ class MainActivity : Activity() {
             rampTo = 0.0
             rampReason = ""
         }
+        // Physical STOP key on the console pauses the board directly. Follow a
+        // genuine transition into PAUSE (never an already-paused state while a
+        // RESUME write is in flight) so the clock doesn't keep ticking over a
+        // stopped belt.
+        if (!keyOut && boardMode == FitPro.Mode.PAUSE &&
+            prevBoardMode != null && prevBoardMode != FitPro.Mode.PAUSE &&
+            Session.isMoving(session)) {
+            Log.i(TAG, "board paused itself (console STOP key?) — pausing workout to match")
+            accumulatedMs += SystemClock.elapsedRealtime() - activeSince
+            session = Session.PAUSED
+            phaseEndsAt = 0L
+            if (targetKph > 0.0) pausedKph = targetKph
+            targetKph = 0.0
+            stopping = false
+            rampTo = 0.0
+            rampReason = ""
+        }
 
         val rawDistance = v[FitPro.Field.DISTANCE] ?: 0.0
         val rawCalories = v[FitPro.Field.CALORIES] ?: 0.0
@@ -3060,6 +3380,7 @@ class MainActivity : Activity() {
 
         val actual = v[FitPro.Field.ACTUAL_KPH] ?: 0.0
         lastActualKph = actual
+        lastBoardKph = v[FitPro.Field.KPH] ?: 0.0
         // Must come before the "confirmed stopped" check below, which is about
         // the belt rather than about ActualKph and has to see this frame's
         // verdict, not the previous one's.
@@ -3456,8 +3777,10 @@ class MainActivity : Activity() {
      * along because a motor tachometer would do just as well as a speedometer.
      */
     private fun probeSpeed() {
+        // A FitPro 1 hunt through FitPro 1 devices. Never against a Gen 7 board.
+        if (fp2 != null) { Log.i(TAG, "fp2: CURRENT_KPH reads 0 while the belt should move"); return }
         Log.i(TAG, "--- speed probe: ActualKph reads 0 while the belt is moving ---")
-        for (dev in listOf(FitPro.Dev.TREADMILL, FitPro.Dev.MAIN, FitPro.Dev.SPEED)) {
+        for (dev in DEVICE_CANDIDATES + FitPro.Dev.SPEED) {
             val reply = conn.exchange(FitPro.readWrite(dev, SPEED_PROBE))
             if (reply == null) { Log.i(TAG, "  dev $dev: no reply"); continue }
             val why = FitPro.rejectReason(reply, SPEED_PROBE)
@@ -3528,13 +3851,49 @@ class MainActivity : Activity() {
         ))
     }
 
+    /**
+     * Find the device address the board answers treadmill fields on.
+     *
+     * TREADMILL (4) on the C1750; INCLINE_TRAINER (5) on the X22i, which
+     * answers 4 with devNotSupported. MAIN (2) is the last resort.
+     *
+     * Runs before [unlockWithRetries], and a locked board answers every read
+     * with securityBlock — so a well-formed securityBlock counts as "this is
+     * the device". An address the board does not serve says devNotSupported
+     * instead, so this cannot pick the wrong one.
+     *
+     * Two things learned on the X22i:
+     *  - Right after the board appears on USB the first writes can fail
+     *    outright. That once skipped 4 and 5 and settled on 2, so a candidate
+     *    with no reply gets one more try before it is passed over.
+     *  - MAIN (2) is an alias there: a request to 2 is answered with device
+     *    byte 5. A good reply names the device that actually answered, and
+     *    that is the one adopted.
+     */
     private fun resolveDeviceId(): Boolean {
         val probe = listOf(FitPro.Field.ACTUAL_KPH)
-        for (candidate in listOf(FitPro.Dev.TREADMILL, FitPro.Dev.MAIN)) {
-            val reply = conn.exchange(FitPro.readWrite(candidate, probe))
-            if (reply != null && FitPro.rejectReason(reply, probe) == null) {
-                deviceId = candidate
-                return true
+        for (candidate in DEVICE_CANDIDATES) {
+            var reply = conn.exchange(FitPro.readWrite(candidate, probe))
+            if (reply == null) {
+                Log.i(TAG, "device $candidate: no reply — retrying once")
+                Thread.sleep(500)
+                reply = conn.exchange(FitPro.readWrite(candidate, probe))
+            }
+            if (reply != null) {
+                val why = FitPro.rejectReason(reply, probe)
+                val locked = FitPro.isValid(reply) &&
+                    (reply[3].toInt() and 0xFF) == FitPro.Status.SECURITY_BLOCK
+                if (why == null || locked) {
+                    val answered = reply[0]
+                    deviceId = if (answered in DEVICE_CANDIDATES) answered else candidate
+                    Log.i(TAG, "board answers on device $deviceId" +
+                            (if (deviceId != candidate) " (asked $candidate)" else "") +
+                            if (locked) " (locked: securityBlock)" else "")
+                    return true
+                }
+                Log.i(TAG, "device $candidate: rejected ($why)")
+            } else {
+                Log.i(TAG, "device $candidate: no reply")
             }
             Thread.sleep(200)
         }
@@ -3634,6 +3993,8 @@ class MainActivity : Activity() {
      * that does not track, which is exactly where we are now.
      */
     private fun readFan() {
+        // FitPro 2's fan encoding is not known yet; the tile stays local.
+        if (fp2 != null) fanReadable = false
         if (fanReadable == false) return
         val reply = conn.exchange(FitPro.readWrite(deviceId, FAN_READ)) ?: return
         val why = FitPro.rejectReason(reply, FAN_READ)
@@ -3739,6 +4100,11 @@ class MainActivity : Activity() {
      * handle to go looking for one would be the more expensive mistake.
      */
     private fun reacquire(): Boolean {
+        pollBusy = true
+        try { return reacquireBoard() } finally { pollBusy = false }
+    }
+
+    private fun reacquireBoard(): Boolean {
         lastReacquireMs = SystemClock.elapsedRealtime()
         val device = conn.findDevice()
         if (device == null) {
@@ -3752,8 +4118,17 @@ class MainActivity : Activity() {
         conn.close()
         val err = conn.open(device)
         if (err != null) { Log.w(TAG, "board silent — reopen failed: $err"); return false }
+        if (conn.isFitPro2) {
+            val board = FitPro2Board(conn)
+            if (!board.setup()) { Log.w(TAG, "board silent — reopened, but FitPro 2 setup failed"); return false }
+            fp2 = board
+            Log.i(TAG, "FitPro 2 board is answering again")
+            lastReplyMs = SystemClock.elapsedRealtime()
+            return true
+        }
+        fp2 = null
         if (!resolveDeviceId()) {
-            Log.w(TAG, "board silent — reopened, but it answers on neither 4 nor 2")
+            Log.w(TAG, "board silent — reopened, but it answers on none of $DEVICE_CANDIDATES")
             return false
         }
         Log.i(TAG, "board is answering again on device $deviceId")
@@ -3788,9 +4163,46 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Abandon a start the board refused, returning cleanly to the welcome screen. */
+    private fun abortStart(why: String) {
+        Log.w(TAG, "start: abandoned — $why")
+        startFrame = null
+        rampTo = 0.0
+        rampReason = ""
+        targetKph = 0.0
+        session = Session.WELCOME
+        workout = "none"
+        clearPlan()
+        resetSession()
+        pendingWrite = null
+        repaint()
+    }
+
+    /**
+     * Bring up a Gen 7 board: product info, feature list, subscribe, limits.
+     */
+    private fun startFitPro2(): Boolean {
+        val board = FitPro2Board(conn)
+        if (!board.setup()) return false
+        fp2 = board
+        when (val r = board.cycle(null, minKph)) {
+            is FitPro2Board.Result.Values -> applyLimits(r.v)
+            else -> {
+                Log.w(TAG, "fp2: no limits from the board — keeping defaults")
+                strap.logRadioCapabilities()
+                ftms.start()
+            }
+        }
+        lastReplyMs = SystemClock.elapsedRealtime()
+        return true
+    }
+
     private fun readLimits() {
         val reply = conn.exchange(FitPro.readWrite(deviceId, LIMITS)) ?: return
-        val v = FitPro.parse(reply, LIMITS)
+        applyLimits(FitPro.parse(reply, LIMITS))
+    }
+
+    private fun applyLimits(v: Map<FitPro.Field, Double>) {
         v[FitPro.Field.MAX_KPH]?.let { if (it > 0) maxKph = it }
         v[FitPro.Field.MIN_KPH]?.let { if (it > 0) minKph = it }
         v[FitPro.Field.MAX_GRADE]?.let { if (it != 0.0) maxGrade = it }
@@ -3830,6 +4242,10 @@ class MainActivity : Activity() {
         SwitchBubble.front(true)
         SwitchBubble.sync(this, cfg)
         inFront = true
+        // Coming back on screen re-checks the board, in case a question was
+        // lost (upstream v0.9.0). After the duplicate check above, so a window
+        // that is only handing over never reaches for the board.
+        if (!running) acquireBoard()
     }
 
     override fun onPause() {
@@ -3858,6 +4274,10 @@ class MainActivity : Activity() {
         stopService(Intent(this, SwitchBubble::class.java))
         conn.close()
         try { unregisterReceiver(permissionReceiver) } catch (_: IllegalArgumentException) {}
+        debugHookReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: IllegalArgumentException) {}
+            debugHookReceiver = null
+        }
         super.onDestroy()
     }
 }

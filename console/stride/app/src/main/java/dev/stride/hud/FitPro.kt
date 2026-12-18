@@ -30,6 +30,9 @@ object FitPro {
     object Dev {
         const val MAIN: Byte = 2
         const val TREADMILL: Byte = 4
+        /** NordicTrack X22i (Android 7.1.2 console) answers DeviceInfo as 5,
+         *  and as devNotSupported on TREADMILL. */
+        const val INCLINE_TRAINER: Byte = 5
         const val SPEED: Byte = 65
         const val GRADE: Byte = 66
     }
@@ -153,7 +156,12 @@ object FitPro {
            for. Read once at startup and logged — see MainActivity's
            readSleepConfig. */
         IDLE_TIMEOUT(34, 2, 1.0, false, false, "Idle timeout", "s"),
-        IDLE_MODE_LOCKOUT(95, 1, 1.0, false, false, "Idle lockout", ""),
+        /* The belt's cold-start interlock (ICON BitField IdleModeLockout).
+           When 1, some FitPro boards (Elite 900, ProForm MP10-ARGON) refuse
+           every software WorkoutMode=running write from IDLE (status:failed)
+           and re-set this after IDLE_TIMEOUT. Writable here so MainActivity
+           can clear it (=0) before starting the belt, the same way iFit does. */
+        IDLE_MODE_LOCKOUT(95, 1, 1.0, false, true, "Idle lockout", ""),
         // FanState: 0 Off, 1 Low, 2 Medium, 3 High, 4 Auto
         FAN_STATE(98, 1, 1.0, false, true, "Fan", ""),
         SLEEP_TIMER_STATE(107, 1, 1.0, false, false, "Sleep timer", ""),
